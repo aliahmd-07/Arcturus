@@ -1,0 +1,27 @@
+# Student data, credentials, and personal API keys (NEVER commit)
+settings.json
+schedules.json
+task_progress.json
+custom_events.json
+reminders.json
+cache_*.json
+.env
+*.secret
+
+# Runtime folders
+uploads/
+assets/downloads/
+assets/schedule_uploads/
+
+# Python / build artifacts
+.venv/
+.venv*/
+__pycache__/
+__pycache__*/
+*.pyc
+build/
+dist/
+*.egg-info/
+
+# Local test captures
+*_sample*.html

@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: arcturus-eaeat
+    runtime: docker
+    plan: free
+    healthCheckPath: /
+    envVars:
+      - key: FLET_WEB
+        value: "1"
+      - key: FLET_SECRET_KEY
+        generateValue: true

@@ -1,0 +1,56 @@
+name: Build Arcturus Apps
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+jobs:
+  build-android-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Build Android APK
+        id: build_apk
+        uses: flet-dev/flet-build-action@v1
+        with:
+          target: apk
+          runner-python-version: "3.12"
+          bundled-python-version: "3.12"
+          build-number: ${{ github.run_number }}
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: arcturus-android-apk-${{ github.run_number }}
+          path: ${{ steps.build_apk.outputs.archive-path }}
+          archive: false
+          if-no-files-found: error
+
+  build-windows-app:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Build Windows App
+        id: build_win
+        uses: flet-dev/flet-build-action@v1
+        with:
+          target: windows
+          runner-python-version: "3.12"
+          bundled-python-version: "3.12"
+          build-number: ${{ github.run_number }}
+
+      - name: Upload Windows Artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: arcturus-windows-${{ github.run_number }}
+          path: ${{ steps.build_win.outputs.archive-path }}
+          archive: false
+          if-no-files-found: error
