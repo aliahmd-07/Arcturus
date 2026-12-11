@@ -87,11 +87,26 @@ class ReminderStore(_JsonFile):
         return out
 
 
+def short_offset(hours):
+    """Format an offset in hours into compact '1w 2d', '3h 30m', '45m'."""
+    total_mins = max(int(round(float(hours) * 60)), 1)
+    w, rem = divmod(total_mins, 7 * 24 * 60)
+    d, rem = divmod(rem, 24 * 60)
+    h, m = divmod(rem, 60)
+    parts = []
+    if w:
+        parts.append(f"{w}w")
+    if d:
+        parts.append(f"{d}d")
+    if h:
+        parts.append(f"{h}h")
+    if m:
+        parts.append(f"{m}m")
+    return " ".join(parts) or "0m"
+
+
 def describe_offset(hours):
-    if hours >= 24 and float(hours) % 24 == 0:
-        days = int(hours // 24)
-        return "1 day before" if days == 1 else f"{days} days before"
-    return f"{hours:g} h before"
+    return f"{short_offset(hours)} before"
 
 
 def parse_custom_offsets(text):

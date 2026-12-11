@@ -97,7 +97,7 @@ from storage import (
     StudiedStore,
     TaskProgressStore,
     describe_offset,
-    parse_custom_offsets,
+    short_offset,
 )
 from theme import (
     DOODLE_TINTS,
@@ -975,20 +975,76 @@ def main(page: ft.Page):
         key = user_prefix() + task["url"]
         current = reminder_store.get_offsets(key)
         presets = (24, 48, 72)
-        field = ice_field("Hours or days before (e.g. 6, 12, 1.5d)", ft.Icons.TIMER_OUTLINED)
-        field.value = ", ".join(f"{h:g}" for h in current if h not in presets)
+        existing_custom = [h for h in current if h not in presets]
+        init_mins = int(round(float(existing_custom[0]) * 60)) if existing_custom else 0
+        init_w, rem = divmod(init_mins, 7 * 24 * 60)
+        init_d, rem = divmod(rem, 24 * 60)
+        init_h, init_m = divmod(rem, 60)
+
+        def unit_box(label, initial):
+            fld = ft.TextField(
+                value=str(initial) if initial else "",
+                hint_text="0",
+                keyboard_type=ft.KeyboardType.NUMBER,
+                text_align=ft.TextAlign.CENTER,
+                border_color=P["line_strong"], border_width=1, focused_border_color=P["accent"],
+                border_radius=12, filled=True, fill_color=P["surface_soft"], cursor_color=P["accent"],
+                text_style=ft.TextStyle(font_family=F_DISPLAY, size=18, color=P["accent"]),
+                hint_style=ft.TextStyle(font_family=F_DISPLAY, size=18, color=P["muted"]),
+                content_padding=ft.Padding(left=4, top=12, right=4, bottom=12),
+            )
+            col = ft.Column(
+                [fld, txt(label, 11, P["muted"], F_BODY_X, text_align=ft.TextAlign.CENTER)],
+                spacing=5, horizontal_alignment=ft.CrossAxisAlignment.CENTER, expand=1,
+            )
+            return fld, col
+
+        w_f, w_col = unit_box("Weeks", init_w)
+        d_f, d_col = unit_box("Days", init_d)
+        h_f, h_col = unit_box("Hours", init_h)
+        m_f, m_col = unit_box("Mins", init_m)
+        err = txt("", 12, ERROR_RED, F_BODY_B)
+
+        def _parse_int(fld):
+            raw = (fld.value or "").translate(_AR_DIGITS).strip()
+            if not raw:
+                return 0
+            if not raw.isdigit():
+                return None
+            return int(raw)
 
         def save(_):
-            offsets = [h for h in current if h in presets] + parse_custom_offsets(field.value)
-            offsets = sorted(set(offsets))
+            vals = [_parse_int(f) for f in (w_f, d_f, h_f, m_f)]
+            if any(v is None for v in vals):
+                err.value = "Use whole numbers only (0 or higher)."
+                page.update()
+                return
+            w_v, d_v, h_v, m_v = vals
+            total_mins = (w_v * 7 * 24 * 60) + (d_v * 24 * 60) + (h_v * 60) + m_v
+            kept_presets = [h for h in current if h in presets]
+            if total_mins == 0:
+                reminder_store.set_offsets(key, task["title"], due, sorted(set(kept_presets)))
+                page.pop_dialog()
+                show_snack("Custom reminder cleared.")
+                on_saved()
+                return
+            hours_val = round(total_mins / 60.0, 4)
+            if hours_val == int(hours_val):
+                hours_val = int(hours_val)
+            offsets = sorted(set(kept_presets + [hours_val]))
             reminder_store.set_offsets(key, task["title"], due, offsets)
             page.pop_dialog()
-            show_snack("Reminders saved." if offsets else "Reminders removed.")
+            show_snack(f"Reminder set: {short_offset(hours_val)} before.")
             on_saved()
 
         page.show_dialog(ice_dialog(
             "Custom reminder",
-            ft.Column([txt(task["title"], 14), field], tight=True, spacing=12, width=340),
+            ft.Column([
+                txt(task["title"], 14, P["text"], F_BODY_X),
+                txt("Remind me this long before the deadline (leave all 0 to clear):", 12, P["muted"], F_BODY),
+                ft.Row([w_col, d_col, h_col, m_col], spacing=8),
+                err,
+            ], tight=True, spacing=12, width=340),
             [close_button("Cancel"), ice_button("Save", save, height=42)]))
 
     # ------------------------------------------------------------------
@@ -1138,7 +1194,7 @@ def main(page: ft.Page):
             for hours, label in ((24, "1 day"), (48, "2 days"), (72, "3 days")):
                 chips.append(make(label, hours in current, lambda _, h=hours: toggle_preset(h)))
             extra = [h for h in current if h not in (24, 48, 72)]
-            chips.append(make("Custom" + (f" ({', '.join(f'{h:g}h' for h in extra)})" if extra else ""),
+            chips.append(make("Custom" + (f" ({', '.join(short_offset(h) for h in extra)})" if extra else ""),
                               bool(extra), lambda _: open_custom_hours_dialog(task, after_custom)))
             chips_row.controls = chips
             bell.visible = bool(current)
