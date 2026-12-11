@@ -162,6 +162,38 @@ class TaskProgressStore(_JsonFile):
             return state
 
 
+class StudiedStore(_JsonFile):
+    """Per-student studied lecture/lab/sheet URLs for per-course progress bars."""
+
+    def __init__(self, path=None):
+        super().__init__(path or os.path.join(STORE_DIR, "studied_materials.json"))
+
+    def studied_urls(self, user):
+        if not user:
+            return set()
+        with self._lock:
+            return set(self._load().get(user, []))
+
+    def is_studied(self, user, url):
+        return url in self.studied_urls(user)
+
+    def toggle(self, user, url):
+        if not user:
+            return False
+        with self._lock:
+            data = self._load()
+            done = set(data.get(user, []))
+            if url in done:
+                done.remove(url)
+                state = False
+            else:
+                done.add(url)
+                state = True
+            data[user] = sorted(done)
+            self._save(data)
+            return state
+
+
 class CustomEventStore(_JsonFile):
     """The student's own reminders shown next to Moodle deadlines."""
 

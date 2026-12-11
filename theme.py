@@ -24,6 +24,7 @@ ICE_NAVY = "#052659"       # Deep Navy (Dark glass surface / Ambient radial glow
 ICE_STEEL = "#5483B3"      # Steel Blue (Glass borders / Secondary controls)
 ICE_SKY = "#7DA0CA"        # Sky Periwinkle (Muted labels / Progress tracks / Icons)
 ICE_CYAN = "#C1E8FF"       # Ice Neon Cyan (Primary dark text / Active pills / Neon glow)
+ERROR_RED = "#FF4D6D"      # Error highlight for invalid login feedback
 
 INK = ICE_OBSIDIAN
 ACCENTS = {
@@ -66,24 +67,24 @@ PALETTES = {
     },
     "light": {
         "is_dark": False,
-        "outer": ICE_SKY,
-        "bg": ICE_CYAN,
-        "surface": rgba(ICE_CYAN, 0.68),
-        "surface_strong": rgba(ICE_CYAN, 0.92),
-        "surface_soft": rgba(ICE_SKY, 0.22),
-        "line": rgba(ICE_STEEL, 0.48),
-        "line_strong": ICE_STEEL,
+        "outer": "#E4EFFA",
+        "bg": "#EDF5FC",
+        "surface": "#F7FBFF",
+        "surface_strong": "#FFFFFF",
+        "surface_soft": rgba(ICE_STEEL, 0.11),
+        "line": rgba(ICE_STEEL, 0.24),
+        "line_strong": rgba(ICE_STEEL, 0.45),
         "text": ICE_OBSIDIAN,
         "text_body": ICE_NAVY,
         "muted": ICE_STEEL,
         "accent": ICE_NAVY,
-        "accent_ink": ICE_CYAN,
+        "accent_ink": "#F7FBFF",
         "secondary": ICE_STEEL,
-        "glow": ICE_STEEL,
-        "blob_a": rgba(ICE_SKY, 0.25),
-        "blob_b": rgba(ICE_STEEL, 0.22),
-        "card_shadow": rgba(ICE_NAVY, 0.10),
-        "status_alert": ICE_NAVY,
+        "glow": rgba(ICE_STEEL, 0.35),
+        "blob_a": rgba(ICE_SKY, 0.18),
+        "blob_b": rgba(ICE_CYAN, 0.35),
+        "card_shadow": rgba(ICE_NAVY, 0.08),
+        "status_alert": ERROR_RED,
     },
 }
 

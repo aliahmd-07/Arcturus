@@ -38,6 +38,7 @@ from config import (
     UPLOAD_DIR,
     _AR_DIGITS,
     fmt_time,
+    normalize_text,
     to_minutes,
 )
 from moodle import (
@@ -93,12 +94,14 @@ from storage import (
     ReminderStore,
     ScheduleStore,
     SettingsStore,
+    StudiedStore,
     TaskProgressStore,
     describe_offset,
     parse_custom_offsets,
 )
 from theme import (
     DOODLE_TINTS,
+    ERROR_RED,
     F_BODY,
     F_BODY_B,
     F_BODY_X,
@@ -150,11 +153,12 @@ def main(page: ft.Page):
     custom_store = CustomEventStore()
     schedule_store = ScheduleStore()
     progress_store = TaskProgressStore()
-    ui_state = {"course_tab": 0, "show_past": False}
+    studied_store = StudiedStore()
+    ui_state = {"course_tab": 0, "show_past": False, "search": ""}
     cal = {"selected": None, "anchor": date.today(), "mode": "week"}
     ai_state = {"messages": [], "busy": False}
     nav_state = {"tab": 0, "course": None}
-    layout_state = {"wide": None}
+    layout_state = {"tier": None}
     ui = {}  # live references: host, nav indicators, calendar pieces, frame...
     session_alive = {"on": True}
     proxy = MoodleFileProxy(lambda: session)  # Feature 1: authenticated file proxy
@@ -166,6 +170,8 @@ def main(page: ft.Page):
     page.on_close = on_session_close
     share_service = ft.Share()
     paths_service = ft.StoragePaths()
+    shared_prefs = ft.SharedPreferences()
+    haptic = ft.HapticFeedback()
     try:
         secure = SecureStorage() if SecureStorage is not None else None
     except Exception:
@@ -222,15 +228,25 @@ def main(page: ft.Page):
             chosen = (os.environ.get("GEMINI_MODEL", "") or GEMINI_DEFAULT_MODEL).strip()
         return GEMINI_DEFAULT_MODEL if chosen in _RETIRED_GEMINI_MODELS else chosen
 
-    def is_wide_screen():
+    def layout_tier():
         w = page.width
         if not w:
-            return not page.web
-        return w >= 760
+            return "wide" if not page.web else "mobile"
+        if w >= 1080:
+            return "wide"
+        if w >= 760:
+            return "medium"
+        return "mobile"
+
+    def is_wide_screen():
+        return layout_tier() != "mobile"
+
+    def is_bento_screen():
+        return layout_tier() == "wide"
 
     def glass_box(content=None, bg=None, radius=20, padding=14, border_color=None, glow=False, blur=0, **kw):
         surface = bg or (
-            P["surface"] if blur else (rgba(ICE_NAVY, 0.62) if P["is_dark"] else rgba(ICE_CYAN, 0.80))
+            P["surface"] if blur else (rgba(ICE_NAVY, 0.62) if P["is_dark"] else P["surface"])
         )
         return ft.Container(
             content=content,
@@ -323,11 +339,16 @@ def main(page: ft.Page):
             on_submit=on_submit, **kw)
 
     def ice_dialog(title, content, actions=None, scrollable=False):
+        acts = list(actions or [])
+        if len(acts) >= 2:
+            for a in acts:
+                a.expand = 1
+            acts = [ft.Row(acts, spacing=10)]
         return ft.AlertDialog(
-            bgcolor=ICE_NAVY if P["is_dark"] else ICE_CYAN,
+            bgcolor=ICE_NAVY if P["is_dark"] else P["surface_strong"],
             shape=ft.RoundedRectangleBorder(radius=20, side=ft.BorderSide(1, P["line_strong"])),
-            title=heading(title, 20), content=content, actions=actions or [],
-            scrollable=scrollable, actions_padding=ft.Padding(left=16, top=4, right=16, bottom=14))
+            title=heading(title, 20), content=content, actions=acts,
+            scrollable=scrollable, actions_padding=ft.Padding(left=16, top=6, right=16, bottom=16))
 
     def close_button(label="Close"):
         return ice_button(label, lambda _: page.pop_dialog(), variant="secondary", height=42)
@@ -357,7 +378,7 @@ def main(page: ft.Page):
         frame, wrapper = ui.get("frame"), ui.get("wrapper")
         if frame is None:
             return
-        wide = is_wide_screen()
+        tier = layout_tier()
         wrapper.bgcolor = P["bg"]
         wrapper.padding = 0
         frame.bgcolor = P["bg"]
@@ -367,12 +388,12 @@ def main(page: ft.Page):
         frame.border = None
         frame.shadow = None
         page.bgcolor = P["bg"]
-        if layout_state["wide"] is not None and wide != layout_state["wide"]:
-            layout_state["wide"] = wide
+        if layout_state["tier"] is not None and tier != layout_state["tier"]:
+            layout_state["tier"] = tier
             if ui.get("host") is not None and user_data.get("username"):
                 build_app_interface(start_tab=nav_state["tab"])
                 return
-        layout_state["wide"] = wide
+        layout_state["tier"] = tier
         page.update()
 
     def ambient_backdrop():
@@ -442,37 +463,69 @@ def main(page: ft.Page):
             login_spinner.visible = loading
         page.update()
 
-    async def store_credentials(username, password, remember):
-        if secure is None:
+    def set_login_error(message=None):
+        err_box = ui.get("login_error_box")
+        err_txt = ui.get("login_error_text")
+        if password_input is not None:
+            password_input.border_color = ERROR_RED if message else P["line_strong"]
+            password_input.focused_border_color = ERROR_RED if message else P["accent"]
+        if err_box is not None and err_txt is not None:
+            err_txt.value = message or ""
+            err_box.visible = bool(message)
+
+    async def shake_login_form():
+        try:
+            await haptic.vibrate()
+        except Exception:
+            pass
+        form_box = ui.get("login_form")
+        if form_box is None or not prefs["motion"]:
             return
+        for dx in (-0.04, 0.04, -0.025, 0.025, -0.012, 0.0):
+            form_box.offset = ft.Offset(dx, 0)
+            try:
+                form_box.update()
+            except Exception:
+                return
+            await asyncio.sleep(0.055)
+
+    async def store_credentials(username, password, remember):
+        cred_store = secure if secure is not None else shared_prefs
         try:
             if remember:
-                await secure.set("moodle_user", username)
-                await secure.set("moodle_pass", password)
+                await cred_store.set("arcturus_moodle_user", username)
+                await cred_store.set("arcturus_moodle_pass", password)
             else:
-                await secure.remove("moodle_user")
-                await secure.remove("moodle_pass")
+                await cred_store.remove("arcturus_moodle_user")
+                await cred_store.remove("arcturus_moodle_pass")
         except Exception:
             pass
 
     async def clear_credentials():
-        if secure is None:
-            return
-        try:
-            await secure.remove("moodle_user")
-            await secure.remove("moodle_pass")
-        except Exception:
-            pass
+        for cred_store in (secure, shared_prefs):
+            if cred_store is None:
+                continue
+            try:
+                await cred_store.remove("arcturus_moodle_user")
+                await cred_store.remove("arcturus_moodle_pass")
+                await cred_store.remove("moodle_user")
+                await cred_store.remove("moodle_pass")
+            except Exception:
+                pass
 
     async def auto_login():
-        """Sign in automatically with credentials saved by 'Remember me'."""
-        if secure is None:
-            return
-        try:
-            saved_user = await secure.get("moodle_user")
-            saved_pass = await secure.get("moodle_pass")
-        except Exception:
-            return
+        """Sign in automatically with credentials saved on this device."""
+        saved_user, saved_pass = None, None
+        for cred_store in (secure, shared_prefs):
+            if cred_store is None:
+                continue
+            try:
+                saved_user = await cred_store.get("arcturus_moodle_user") or await cred_store.get("moodle_user")
+                saved_pass = await cred_store.get("arcturus_moodle_pass") or await cred_store.get("moodle_pass")
+                if saved_user and saved_pass:
+                    break
+            except Exception:
+                continue
         if saved_user and saved_pass and username_input is not None:
             username_input.value = saved_user
             password_input.value = saved_pass
@@ -489,12 +542,15 @@ def main(page: ft.Page):
         username = (username_input.value or "").strip()
         password = password_input.value or ""
         if not username or not password:
-            set_status("Enter your Student ID and password to continue.", P["status_alert"])
+            set_login_error("Enter your Student ID and password to continue.")
+            set_status("", P["muted"])
             page.update()
+            page.run_task(shake_login_form)
             return
+        set_login_error(None)
         set_status("Connecting securely to Moodle…", P["muted"])
         set_login_loading(True)
-        remember = bool(remember_input is not None and remember_input.value)
+        remember = bool(remember_input is None or remember_input.value)
         page.run_thread(login_worker, username, password, remember)
 
     def login_worker(username, password, remember=False):
@@ -518,9 +574,11 @@ def main(page: ft.Page):
                 "login/index.php" in login_res.url
                 and login_soup.select_one("form#login, input[name='username']") is not None)
             if error_message is not None or remains_on_login:
-                set_status("Login failed: Invalid Student ID or Password.", P["status_alert"])
+                set_login_error("Wrong Student ID or Password. Please check and try again.")
+                set_status("", P["muted"])
                 is_loading = False
                 set_login_loading(False)
+                page.run_task(shake_login_form)
                 return
 
             dashboard_res = session.get(f"{BASE_URL}/my/", timeout=20)
@@ -528,9 +586,11 @@ def main(page: ft.Page):
             dashboard_soup = BeautifulSoup(dashboard_res.text, "html.parser")
             if ("login/index.php" in dashboard_res.url
                     and dashboard_soup.select_one("form#login, input[name='username']") is not None):
-                set_status("Login failed: Moodle returned to the sign-in page.", P["status_alert"])
+                set_login_error("Login failed: Moodle returned to the sign-in page.")
+                set_status("", P["muted"])
                 is_loading = False
                 set_login_loading(False)
+                page.run_task(shake_login_form)
                 return
 
             user_data["name"] = extract_student_name(dashboard_soup, login_soup)
@@ -938,9 +998,10 @@ def main(page: ft.Page):
         host = ui.get("host")
         if host is None:
             return
+        if isinstance(host, ft.AnimatedSwitcher):
+            host.duration = (180 if (animate and prefs["motion"]) else 1)
+            host.reverse_duration = (120 if (animate and prefs["motion"]) else 1)
         host.content = content
-        host.opacity = 1
-        host.offset = ft.Offset(0, 0)
         try:
             host.update()
         except Exception:
@@ -1364,7 +1425,7 @@ def main(page: ft.Page):
         ui["cal_title"].value = f"{anchor:%a %d %b}" if mode == "day" else f"{anchor:%B %Y}"
 
         mode_pills = []
-        wide_cal = is_wide_screen()
+        wide_cal = is_bento_screen()
         for m_key, m_label in (("day", "Day"), ("week", "Week"), ("month", "Month")):
             on = mode == m_key
             pill = ft.Container(
@@ -1427,7 +1488,7 @@ def main(page: ft.Page):
         page.update()
 
     def build_calendar_card():
-        wide_cal = is_wide_screen()
+        wide_cal = is_bento_screen()
         ui["cal_title"] = ft.Text("", size=17 if not wide_cal else 18, color=P["text"], font_family=F_DISPLAY,
                                   max_lines=1, overflow=ft.TextOverflow.ELLIPSIS)
         ui["cal_modes"] = ft.Row(spacing=2, tight=wide_cal)
@@ -1640,7 +1701,7 @@ def main(page: ft.Page):
                 chip(q, P["surface_soft"], P["text"], size=11),
                 lambda _, q=q: submit_question(q),
             )
-            for q in ("What's due soon?", "What should I study first?", "Plan my day")
+            for q in ("What's due soon?", "What should I study first?", "Plan study blocks", "Plan my day")
         ]
 
         refresh_key_banner()
@@ -1744,9 +1805,67 @@ def main(page: ft.Page):
                             clip_behavior=ft.ClipBehavior.ANTI_ALIAS, bgcolor=P["surface_soft"],
                             shadow=neon_glow(alpha=0.20, blur=12, spread=0))
 
+    def build_next_class_banner():
+        now = datetime.now()
+        now_min = now.hour * 60 + now.minute
+        today_name = DAYS[(date.today().weekday() + 1) % 7]
+        today_iso = date.today().isoformat()
+        all_sched = schedule_store.list(user_data["username"])
+        today_items = [
+            e for e in all_sched
+            if (e.get("category") == "weekly" and e.get("day") == today_name)
+            or (e.get("category") in ("midterm", "final") and e.get("date") == today_iso)
+        ]
+        today_items.sort(key=lambda e: to_minutes(e["start"]))
+        if not today_items:
+            return None
+        current = next(
+            (e for e in today_items if to_minutes(e["start"]) <= now_min < to_minutes(e["end"])),
+            None,
+        )
+        upcoming = next(
+            (e for e in today_items if to_minutes(e["start"]) > now_min),
+            None,
+        )
+        if current:
+            left_m = to_minutes(current["end"]) - now_min
+            tag, title_s = "IN CLASS NOW", f"{current['subject']} ({current.get('kind') or 'Class'})"
+            sub_s = f"Ends {fmt_time(current['end'])} ({left_m}m left)" + (f" · {current['room']}" if current.get("room") else "")
+            icon_n, glow_on = ft.Icons.PLAY_CIRCLE_FILLED_ROUNDED, True
+        elif upcoming:
+            wait_m = to_minutes(upcoming["start"]) - now_min
+            hrs, mins = divmod(wait_m, 60)
+            wait_str = f"{hrs}h {mins}m" if hrs else f"{mins}m"
+            tag = "FREE BREAK" if wait_m >= 45 else "NEXT UP"
+            title_s = f"{upcoming['subject']} at {fmt_time(upcoming['start'])}"
+            sub_s = f"In {wait_str}" + (f" · {upcoming['room']}" if upcoming.get("room") else "") + (" · Good time for a study block" if wait_m >= 45 else "")
+            icon_n, glow_on = ft.Icons.SCHEDULE_ROUNDED, wait_m <= 30
+        else:
+            return None
+        return press(
+            glass_box(
+                ft.Row([
+                    ft.Container(
+                        content=ft.Icon(icon_n, size=22, color=P["accent_ink"]),
+                        width=42, height=42, bgcolor=P["accent"], border_radius=12,
+                        alignment=ft.Alignment.CENTER,
+                    ),
+                    ft.Column([
+                        ft.Row([chip(tag, P["accent"], P["accent_ink"], size=9, glow=glow_on)], spacing=6),
+                        txt(title_s, 14, P["text"], F_BODY_X, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
+                        txt(sub_s, 12, P["muted"], F_BODY, max_lines=2),
+                    ], spacing=2, expand=True),
+                    ft.Icon(ft.Icons.CHEVRON_RIGHT_ROUNDED, size=20, color=P["muted"]),
+                ], spacing=12, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+                padding=12, glow=glow_on,
+            ),
+            lambda _: go_tab(3),
+        )
+
     def build_assignments_page():
         countdown_labels["dashboard"].clear()
         wide = is_wide_screen()
+        bento_on = is_bento_screen()
         first = (user_data["name"].split() or ["there"])[0]
         ui["sync_label"] = txt(sync_status_text(), 11, P["muted"], F_BODY)
         refresh_btn = round_button(
@@ -1766,7 +1885,7 @@ def main(page: ft.Page):
             spacing=10,
             vertical_alignment=ft.CrossAxisAlignment.CENTER)
         add_btn = ice_button("Reminder", open_add_reminder_dialog, icon=ft.Icons.ADD_ROUNDED, height=44)
-        sync_btn = ice_button("Google Calendar", open_sync_dialog, variant="secondary",
+        sync_btn = ice_button("Calendar", open_sync_dialog, variant="secondary",
                               icon=ft.Icons.SYNC_ROUNDED, height=44)
         add_btn.expand = 1
         sync_btn.expand = 1
@@ -1790,13 +1909,15 @@ def main(page: ft.Page):
         ui["list_holder"] = ft.AnimatedSwitcher(
             content=ft.Container(), transition=ft.AnimatedSwitcherTransition.FADE,
             duration=240 if prefs["motion"] else 1, reverse_duration=160 if prefs["motion"] else 1)
+        next_banner = build_next_class_banner()
         progress_card = build_progress_card()
         calendar_card = build_calendar_card()
         render_list()
 
-        if wide:
+        if bento_on:
             left_col = ft.Column(
-                [progress_card, ft.Row([add_btn, sync_btn], spacing=12), *new_section],
+                [*([next_banner] if next_banner else []), progress_card,
+                 ft.Row([add_btn, sync_btn], spacing=12), *new_section],
                 spacing=16, expand=5,
             )
             right_col = ft.Column(
@@ -1811,10 +1932,11 @@ def main(page: ft.Page):
                 [header, bento],
                 spacing=18, expand=True, padding=ft.Padding(left=26, top=24, right=26, bottom=90))
 
+        pad_x = 24 if wide else 18
         return ft.ListView(
-            [header, progress_card, calendar_card, ft.Row([add_btn, sync_btn], spacing=12),
-             *new_section, ui["list_holder"]],
-            spacing=16, expand=True, padding=ft.Padding(left=18, top=18, right=18, bottom=110))
+            [header, *([next_banner] if next_banner else []), progress_card, calendar_card,
+             ft.Row([add_btn, sync_btn], spacing=12), *new_section, ui["list_holder"]],
+            spacing=16, expand=True, padding=ft.Padding(left=pad_x, top=18, right=pad_x, bottom=96 if wide else 120))
 
     def open_course_from_dashboard(course):
         show_course(course)
@@ -1830,44 +1952,136 @@ def main(page: ft.Page):
         urls += [t["url"] for t in cache["tasks"]]
         return sum(is_new(cache, u) for u in urls)
 
+    def course_study_progress(course, content=None):
+        cache = content if content is not None else load_course_cache(user_data["username"], course["url"])
+        if not cache:
+            return 0, 0, 0.0
+        urls = [i["url"] for items in cache["materials"].values() for i in items]
+        total = len(urls)
+        if not total:
+            return 0, 0, 0.0
+        studied = studied_store.studied_urls(user_data["username"])
+        done = sum(1 for u in urls if u in studied)
+        return done, total, done / total
+
+    def search_all_materials(query):
+        q = normalize_text(query)
+        if not q:
+            return []
+        hits = []
+        for course in courses_list:
+            cache = load_course_cache(user_data["username"], course["url"])
+            if not cache:
+                continue
+            cname = course_name(course["title"])
+            for key, items in cache["materials"].items():
+                label = CATEGORY_LABELS[key][0]
+                for item in items:
+                    hay = normalize_text(f"{item['name']} {item.get('section', '')} {cname} {label}")
+                    if q in hay:
+                        hits.append((course, label, item))
+        return hits[:25]
+
     def build_courses_page():
         wide = is_wide_screen()
         pad_x = 26 if wide else 18
-        cards = []
-        for index, course in enumerate(courses_list):
-            name = course_name(course["title"])
-            fresh = new_count(course)
-            tint = DOODLE_TINTS[index % len(DOODLE_TINTS)]
-            badge = chip(f"{fresh} NEW", P["accent"], P["accent_ink"], glow=True) if fresh else ft.Container()
-            box = glass_box(
-                ft.Column(
-                    [ft.Row([ft.Container(content=doodle(course_doodle(name), 44), width=62, height=62,
-                                          bgcolor=ICE_CYAN if P["is_dark"] else rgba(ICE_NAVY, 0.10),
-                                          border=line(1, P["line_strong"]), border_radius=31,
-                                          shadow=neon_glow(tint, alpha=0.22, blur=14, spread=0),
-                                          alignment=ft.Alignment.CENTER),
-                             ft.Container(expand=True), badge],
-                            vertical_alignment=ft.CrossAxisAlignment.START),
-                     ft.Text(name, size=18, color=P["text"], font_family=F_DISPLAY_2, max_lines=2,
-                             overflow=ft.TextOverflow.ELLIPSIS),
-                     txt(course_code(course["title"]) or "Moodle course", 11, P["muted"], F_BODY)],
-                    spacing=10, alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
-                padding=16)
-            cards.append(press(box, lambda _, c=course: show_course(c)))
-        body = (ft.GridView(cards, max_extent=250 if wide else 210, child_aspect_ratio=1.0 if wide else 0.92,
-                            spacing=16, run_spacing=16, expand=True,
-                            padding=ft.Padding(left=pad_x, top=8, right=pad_x, bottom=96 if wide else 110))
-                if cards else empty_state(course_error or "Your enrolled Moodle courses will appear here."))
+        search_field = ice_field(
+            None, ft.Icons.SEARCH_ROUNDED,
+            hint_text="Search lectures, sheets, labs across all courses…",
+            hint_style=ft.TextStyle(font_family=F_BODY, size=13, color=P["muted"]),
+        )
+        search_field.value = ui_state.get("search", "")
+        content_holder = ft.Container(expand=True)
+
+        def build_grid():
+            cards = []
+            for index, course in enumerate(courses_list):
+                name = course_name(course["title"])
+                fresh = new_count(course)
+                done_n, total_n, ratio = course_study_progress(course)
+                pct = int(round(ratio * 100))
+                tint = DOODLE_TINTS[index % len(DOODLE_TINTS)]
+                badge = chip(f"{fresh} NEW", P["accent"], P["accent_ink"], glow=True) if fresh else ft.Container()
+                prog_row = ft.Column([
+                    ft.Row([
+                        txt(f"{done_n}/{total_n} studied" if total_n else "Open to sync", 11, P["muted"], F_BODY),
+                        ft.Container(expand=True),
+                        txt(f"{pct}%" if total_n else "", 11, P["accent"], F_BODY_X),
+                    ]),
+                    ft.ProgressBar(value=ratio, bar_height=6, color=P["accent"],
+                                   bgcolor=rgba(ICE_SKY, 0.22), border_radius=4),
+                ], spacing=4)
+                box = glass_box(
+                    ft.Column(
+                        [ft.Row([ft.Container(content=doodle(course_doodle(name), 40), width=56, height=56,
+                                              bgcolor=ICE_CYAN if P["is_dark"] else rgba(ICE_NAVY, 0.08),
+                                              border=line(1, P["line_strong"]), border_radius=28,
+                                              shadow=neon_glow(tint, alpha=0.20, blur=12, spread=0),
+                                              alignment=ft.Alignment.CENTER),
+                                 ft.Container(expand=True), badge],
+                                vertical_alignment=ft.CrossAxisAlignment.START),
+                         ft.Text(name, size=17, color=P["text"], font_family=F_DISPLAY_2, max_lines=2,
+                                 overflow=ft.TextOverflow.ELLIPSIS),
+                         txt(course_code(course["title"]) or "Moodle course", 11, P["muted"], F_BODY),
+                         prog_row],
+                        spacing=8, alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
+                    padding=15)
+                cards.append(press(box, lambda _, c=course: show_course(c)))
+            return (ft.GridView(cards, max_extent=260 if wide else 210, child_aspect_ratio=0.92 if wide else 0.84,
+                                spacing=16, run_spacing=16, expand=True,
+                                padding=ft.Padding(left=pad_x, top=8, right=pad_x, bottom=96 if wide else 120))
+                    if cards else empty_state(course_error or "Your enrolled Moodle courses will appear here."))
+
+        def render_courses_body():
+            q = (search_field.value or "").strip()
+            ui_state["search"] = q
+            if not q:
+                content_holder.content = build_grid()
+                return
+            hits = search_all_materials(q)
+            if not hits:
+                content_holder.content = empty_state(f"No files matched '{q}'.")
+                return
+            rows = []
+            for course, cat_lbl, item in hits:
+                rows.append(press(
+                    glass_box(
+                        ft.Row([
+                            ft.Icon(ft.Icons.INSERT_DRIVE_FILE_ROUNDED, size=20, color=P["accent"]),
+                            ft.Column([
+                                txt(item["name"], 14, P["text"], F_BODY_X, max_lines=2),
+                                txt(f"{course_name(course['title'])} · {cat_lbl}", 11, P["muted"], F_BODY),
+                            ], spacing=2, expand=True),
+                            ft.Icon(ft.Icons.OPEN_IN_NEW_ROUNDED, size=18, color=P["muted"]),
+                        ], spacing=10, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+                        padding=12,
+                    ),
+                    lambda _, i=item: open_material(i),
+                ))
+            content_holder.content = ft.ListView(
+                rows, spacing=12, expand=True,
+                padding=ft.Padding(left=pad_x, top=8, right=pad_x, bottom=96 if wide else 120),
+            )
+
+        def on_search(_):
+            render_courses_body()
+            page.update()
+
+        search_field.on_change = on_search
+        render_courses_body()
         return ft.Column(
             [ft.Container(
-                content=ft.Column([display_heading("Courses", 28),
-                                   txt(f"{len(courses_list)} enrolled course{'s' if len(courses_list) != 1 else ''}",
-                                       13, P["muted"])], spacing=2),
-                padding=ft.Padding(left=pad_x, top=22, right=pad_x, bottom=8)),
-             body],
+                content=ft.Column([
+                    display_heading("Courses", 28),
+                    txt(f"{len(courses_list)} enrolled course{'s' if len(courses_list) != 1 else ''}",
+                        13, P["muted"]),
+                    ft.Container(search_field, padding=ft.Padding(left=0, top=8, right=0, bottom=0)),
+                ], spacing=2),
+                padding=ft.Padding(left=pad_x, top=22, right=pad_x, bottom=6)),
+             content_holder],
             spacing=0, expand=True)
 
-    def material_tile(item, course, content):
+    def material_tile(item, course, content, on_studied_change=None):
         icon, color = {
             "folder": (ft.Icons.FOLDER_ROUNDED, ICE_CYAN),
             "link": (ft.Icons.PLAY_ARROW_ROUNDED, ICE_STEEL),
@@ -1880,6 +2094,18 @@ def main(page: ft.Page):
         subtitle = " · ".join(v for v in (item["section"].strip(), item["badge"]) if v)
         new_chip = chip("NEW", P["accent"], P["accent_ink"], glow=True)
         new_chip.visible = is_new(content, item["url"])
+
+        def on_check(e):
+            studied_store.toggle(user_data["username"], item["url"])
+            if on_studied_change:
+                on_studied_change()
+            page.update()
+
+        chk = ft.Checkbox(
+            value=studied_store.is_studied(user_data["username"], item["url"]),
+            active_color=P["accent"], check_color=P["accent_ink"],
+            on_change=on_check, tooltip="Mark as studied",
+        )
         trailing = [new_chip]
         if is_file and not page.web:
             trailing.append(ft.IconButton(
@@ -1889,14 +2115,15 @@ def main(page: ft.Page):
             ))
         trailing.append(ft.Icon(action_icon, size=20, color=P["text"]))
         box = glass_box(
-            ft.Row([ft.Container(content=ft.Icon(icon, size=22, color=icon_ink), width=44, height=44,
+            ft.Row([chk,
+                    ft.Container(content=ft.Icon(icon, size=20, color=icon_ink), width=40, height=40,
                                  bgcolor=color, border=line(1, P["line_strong"]), border_radius=12,
                                  alignment=ft.Alignment.CENTER),
                     ft.Column([txt(item["name"], 14, font=F_BODY_X, max_lines=3),
                                txt(subtitle, 11, P["muted"], F_BODY, visible=bool(subtitle))],
                               spacing=2, expand=True),
                     *trailing],
-                   spacing=10, vertical_alignment=ft.CrossAxisAlignment.CENTER), padding=12)
+                   spacing=8, vertical_alignment=ft.CrossAxisAlignment.CENTER), padding=10)
 
         def tap(_, i=item):
             if new_chip.visible:
@@ -1913,18 +2140,30 @@ def main(page: ft.Page):
         pad_x = 26 if wide else 18
         sections = []  # (label, count, fresh, panel)
 
+        c_prog_bar = ft.ProgressBar(value=0, bar_height=7, color=P["accent"],
+                                    bgcolor=rgba(ICE_SKY, 0.22), border_radius=5)
+        c_prog_lbl = txt("", 11, P["muted"], F_BODY_B)
+
+        def update_course_progress():
+            done_n, total_n, ratio = course_study_progress(course, content)
+            pct = int(round(ratio * 100))
+            c_prog_bar.value = ratio
+            c_prog_lbl.value = f"{done_n} of {total_n} materials studied · {pct}%" if total_n else "No materials yet"
+
+        update_course_progress()
+
         def list_panel(controls, empty_text):
             if not controls:
                 return empty_state(empty_text)
             return ft.ListView(controls, spacing=14, expand=True,
-                               padding=ft.Padding(left=pad_x, top=10, right=pad_x, bottom=96 if wide else 110))
+                               padding=ft.Padding(left=pad_x, top=10, right=pad_x, bottom=96 if wide else 120))
 
         order = [CAT_LECTURES, CAT_LABS, CAT_REFS, CAT_QBANK, CAT_EXAMS]
         for key in order:
             items = content["materials"][key]
             sections.append((CATEGORY_LABELS[key][0], len(items),
                              sum(is_new(content, i["url"]) for i in items),
-                             list_panel([material_tile(i, course, content) for i in items],
+                             list_panel([material_tile(i, course, content, update_course_progress) for i in items],
                                         "Nothing here yet.")))
         tasks = content["tasks"]
         sections.append(("Assignments", len(tasks), sum(is_new(content, t["url"]) for t in tasks),
@@ -1933,7 +2172,7 @@ def main(page: ft.Page):
         others = content["materials"][CAT_OTHER]
         if others:
             sections.append(("Other", len(others), sum(is_new(content, i["url"]) for i in others),
-                             list_panel([material_tile(i, course, content) for i in others], "")))
+                             list_panel([material_tile(i, course, content, update_course_progress) for i in others], "")))
 
         selected = min(ui_state["course_tab"], len(sections) - 1)
         switcher = ft.AnimatedSwitcher(
@@ -1978,11 +2217,16 @@ def main(page: ft.Page):
              round_button(ft.Icons.REFRESH_ROUNDED, lambda _, c=course: refresh_course(c),
                           bg=P["accent"], tooltip="Check for new files", glow=True)],
             vertical_alignment=ft.CrossAxisAlignment.CENTER, spacing=12)
+        prog_box = ft.Container(
+            ft.Column([c_prog_lbl, c_prog_bar], spacing=5),
+            padding=ft.Padding(left=pad_x, top=0, right=pad_x, bottom=0),
+        )
         return ft.Column(
             [ft.Container(header, padding=ft.Padding(left=pad_x, top=18, right=pad_x, bottom=0)),
-             ft.Container(tabs_row, padding=ft.Padding(left=pad_x, top=4, right=pad_x, bottom=2)),
+             prog_box,
+             ft.Container(tabs_row, padding=ft.Padding(left=pad_x, top=2, right=pad_x, bottom=2)),
              switcher],
-            spacing=12, expand=True)
+            spacing=10, expand=True)
 
     def render_course(course, content, note="", animate=False):
         swap(build_course_page(course, content, note), direction=1, animate=animate)
@@ -2052,13 +2296,18 @@ def main(page: ft.Page):
     # ------------------------------------------------------------------
     # Page 3: Profile & settings
     # ------------------------------------------------------------------
-    def change_setting(**values):
+    async def _apply_setting_smooth(values):
+        await asyncio.sleep(0.22)
         settings_store.update(user_data["username"], **values)
         apply_user_settings(user_data["username"])
         build_app_interface(start_tab=2)
 
+    def change_setting(**values):
+        page.run_task(_apply_setting_smooth, values)
+
     def build_profile_page():
         wide = is_wide_screen()
+        bento_on = is_bento_screen()
         s = settings_store.get(user_data["username"])
         now = datetime.now()
         due_soon = sum(1 for t in all_items() if t.get("due") and now < t["due"] < now + timedelta(days=7))
@@ -2176,7 +2425,7 @@ def main(page: ft.Page):
         logout_btn = ice_button("Log out", logout_action, variant="secondary",
                                 icon=ft.Icons.LOGOUT_ROUNDED, height=50)
 
-        if wide:
+        if bento_on:
             left_col = ft.Column([identity, stats_row, details_card], spacing=16, expand=5,
                                  horizontal_alignment=ft.CrossAxisAlignment.STRETCH)
             right_col = ft.Column([avatar_card, theme_card, gemini_card, logout_btn], spacing=16, expand=6,
@@ -2186,9 +2435,11 @@ def main(page: ft.Page):
                  ft.Row([left_col, right_col], spacing=18, vertical_alignment=ft.CrossAxisAlignment.START)],
                 spacing=18, expand=True, padding=ft.Padding(left=26, top=24, right=26, bottom=96))
 
+        pad_x = 24 if wide else 18
         return ft.ListView(
-            [identity, stats_row, avatar_card, details_card, theme_card, gemini_card, logout_btn],
-            spacing=16, expand=True, padding=ft.Padding(left=18, top=20, right=18, bottom=110))
+            [display_heading("Profile", 28), identity, stats_row, avatar_card,
+             details_card, theme_card, gemini_card, logout_btn],
+            spacing=16, expand=True, padding=ft.Padding(left=pad_x, top=20, right=pad_x, bottom=96 if wide else 120))
 
     # ------------------------------------------------------------------
     # Page 4: Schedule (weekly classes, midterms, finals) with screenshot import
@@ -2419,11 +2670,41 @@ def main(page: ft.Page):
         page.update()
 
     def open_review_dialog(entries, skipped):
-        colors = assign_subject_colors([e["subject"] for e in entries])
+        all_parsed = list(entries)
+        colors = assign_subject_colors([e["subject"] for e in all_parsed])
         rows = ft.Column(spacing=8, tight=True, scroll=ft.ScrollMode.AUTO)
         count = txt("", 12, P["muted"], F_BODY)
+        has_exams = any(e.get("category") in ("midterm", "final") for e in all_parsed)
+        enrolled_names = [normalize_text(course_name(c["title"])) for c in courses_list]
+
+        def _matches_enrolled(subject):
+            if not enrolled_names:
+                return True
+            s_norm = normalize_text(subject)
+            # Roman numeral normalization (Math I -> Math 1, Physics II -> Physics 2)
+            s_norm = re.sub(r"\bii\b", "2", re.sub(r"\bi\b", "1", s_norm))
+            s_nums = re.findall(r"\d+", s_norm)
+            for en in enrolled_names:
+                en_nums = re.findall(r"\d+", en)
+                if s_nums and en_nums and s_nums != en_nums:
+                    continue
+                en_words = [w for w in re.split(r"[^a-z0-9]+", en) if len(w) >= 3]
+                if en_words and any(w in s_norm for w in en_words):
+                    return True
+            return False
+
+        filter_state = {"only_enrolled": bool(has_exams and enrolled_names)}
+        removed_ids = set()
+
+        def active_entries():
+            out = [e for e in all_parsed if e["id"] not in removed_ids]
+            if filter_state["only_enrolled"]:
+                filtered = [e for e in out if _matches_enrolled(e["subject"])]
+                return filtered if filtered else out
+            return out
 
         def rebuild():
+            shown = active_entries()
             rows.controls = [
                 ft.Row([ft.Container(width=10, height=42, bgcolor=colors.get(e["subject"], P["accent"]),
                                      border=line(1, P["line_strong"]), border_radius=5),
@@ -2435,34 +2716,50 @@ def main(page: ft.Page):
                         ft.IconButton(icon=ft.Icons.CLOSE_ROUNDED, icon_size=18, icon_color=P["text"],
                                       tooltip="Remove", on_click=lambda _, e=e: remove(e))],
                        vertical_alignment=ft.CrossAxisAlignment.CENTER, spacing=8)
-                for e in entries]
-            count.value = (f"{len(entries)} found. Remove anything that looks wrong."
-                           + (f" {skipped} row(s) could not be read — use a larger, full-width "
-                              "screenshot or add them with +." if skipped else ""))
+                for e in shown]
+            hidden_n = len([e for e in all_parsed if e["id"] not in removed_ids]) - len(shown)
+            count.value = (
+                f"{len(shown)} ready to save"
+                + (f" ({hidden_n} non-enrolled hidden)" if hidden_n > 0 else "")
+                + (f". {skipped} row(s) unreadable." if skipped else ".")
+            )
+
+        def toggle_filter(e):
+            filter_state["only_enrolled"] = bool(e.control.value)
+            rebuild()
+            page.update()
 
         def remove(e):
-            entries.remove(e)
+            removed_ids.add(e["id"])
             rebuild()
             page.update()
 
         def save(_):
-            if not entries:
+            chosen = active_entries()
+            if not chosen:
                 page.pop_dialog()
                 return
-            schedule_store.replace(user_data["username"], entries)
-            cats = {e["category"] for e in entries}
+            schedule_store.replace(user_data["username"], chosen)
+            cats = {e["category"] for e in chosen}
             if sched["view"] not in cats:
                 sched.update(view=sorted(cats, key=[k for k, _ in SCHEDULE_VIEWS].index)[0], day=None)
             page.pop_dialog()
-            show_snack(f"Saved {len(entries)} entr{'ies' if len(entries) != 1 else 'y'} to your schedule.")
+            show_snack(f"Saved {len(chosen)} entr{'ies' if len(chosen) != 1 else 'y'} to your schedule.")
             refresh_schedule()
+
+        filter_row = ft.Row([
+            txt("My enrolled courses only", 12, P["text"], F_BODY_B, expand=True),
+            ft.Switch(value=filter_state["only_enrolled"], on_change=toggle_filter,
+                      active_track_color=P["accent"], thumb_color=P["accent_ink"],
+                      inactive_track_color=P["surface_soft"]),
+        ], vertical_alignment=ft.CrossAxisAlignment.CENTER, visible=bool(enrolled_names))
 
         rebuild()
         page.show_dialog(ice_dialog(
             "Check your schedule",
-            ft.Column([count, ft.Container(rows, height=min(64 * len(entries) + 8, 340))],
+            ft.Column([filter_row, count, ft.Container(rows, height=min(64 * max(len(active_entries()), 1) + 8, 320))],
                       tight=True, spacing=10, width=380),
-            [close_button("Cancel"), ice_button("Save to schedule", save, height=42)]))
+            [close_button("Cancel"), ice_button("Save", save, height=42)]))
 
     def open_parser_help_dialog(message):
         page.show_dialog(ice_dialog(
@@ -2631,6 +2928,7 @@ def main(page: ft.Page):
 
     def build_schedule_page():
         wide = is_wide_screen()
+        bento_on = is_bento_screen()
         pad_x = 26 if wide else 18
         ui["sched_chips"] = ft.Row(view_chips(), spacing=10, scroll=ft.ScrollMode.HIDDEN)
         ui["sched_switcher"] = ft.AnimatedSwitcher(
@@ -2642,7 +2940,7 @@ def main(page: ft.Page):
         add_btn = round_button(ft.Icons.ADD_ROUNDED, open_manual_entry_dialog, size=46, tooltip="Add manually")
         title_block = ft.Column([display_heading("Schedule", 28),
                                  txt("Your classes and exams, Arctic-organized.", 13, P["muted"])], spacing=2)
-        if wide:
+        if bento_on:
             toolbar = ft.Row([ui["sched_chips"], ft.Container(expand=True), upload, add_btn],
                              spacing=12, vertical_alignment=ft.CrossAxisAlignment.CENTER)
             controls = [title_block, toolbar, ui["sched_switcher"]]
@@ -2651,7 +2949,7 @@ def main(page: ft.Page):
             controls = [title_block, ui["sched_chips"], ft.Row([upload, add_btn], spacing=12), ui["sched_switcher"]]
         return ft.ListView(
             controls,
-            spacing=16, expand=True, padding=ft.Padding(left=pad_x, top=22, right=pad_x, bottom=96 if wide else 110))
+            spacing=16, expand=True, padding=ft.Padding(left=pad_x, top=22, right=pad_x, bottom=96 if wide else 120))
 
     # ------------------------------------------------------------------
     # Responsive Navigation (Desktop Glass Sidebar / Mobile Floating Pill) & Floating AI
@@ -2672,11 +2970,14 @@ def main(page: ft.Page):
                 icon.color = P["accent_ink"] if on else P["muted"]
                 label.color = P["accent_ink"] if on else P["text"]
             else:
-                _, indicator, icon, label = item
-                indicator.scale = 1 if on else 0.6
-                indicator.opacity = 1 if on else 0
+                _, orb, icon, label = item
+                orb.offset = ft.Offset(0, -0.38 if on else 0.0)
+                orb.scale = 1.08 if on else 0.92
+                orb.bgcolor = P["accent"] if on else rgba(ICE_STEEL, 0.0)
+                orb.border = line(3 if on else 0, P["bg"] if on else rgba(ICE_SKY, 0.0))
+                orb.shadow = neon_glow(alpha=0.34, blur=16, spread=1) if on else None
                 icon.color = P["accent_ink"] if on else P["muted"]
-                label.color = P["accent_ink"] if on else P["muted"]
+                label.color = P["accent"] if on else P["muted"]
         page.update()
 
     def go_tab(index):
@@ -2739,30 +3040,46 @@ def main(page: ft.Page):
         ui["nav"], items = [], []
         for i, (label, icon_name) in enumerate(NAV):
             on = i == selected
-            indicator = ft.Container(
-                width=74, height=52, bgcolor=P["accent"], border=line(1, P["accent"]), border_radius=16,
-                shadow=neon_glow(alpha=0.28, blur=16, spread=0), scale=1 if on else 0.6, opacity=1 if on else 0,
-                animate_scale=anim(300, ft.AnimationCurve.EASE_OUT_BACK), animate_opacity=anim(200))
             icon = ft.Icon(icon_name, size=22, color=P["accent_ink"] if on else P["muted"])
-            text = ft.Text(label, size=10, color=P["accent_ink"] if on else P["muted"], font_family=F_BODY_X)
-            ui["nav"].append(("mob", indicator, icon, text))
+            orb = ft.Container(
+                content=icon,
+                width=46, height=46, border_radius=23,
+                alignment=ft.Alignment.CENTER,
+                bgcolor=P["accent"] if on else rgba(ICE_STEEL, 0.0),
+                border=line(3 if on else 0, P["bg"] if on else rgba(ICE_SKY, 0.0)),
+                shadow=neon_glow(alpha=0.34, blur=16, spread=1) if on else None,
+                offset=ft.Offset(0, -0.38 if on else 0.0),
+                scale=1.08 if on else 0.92,
+                animate_offset=anim(280, ft.AnimationCurve.EASE_OUT_BACK),
+                animate_scale=anim(240, ft.AnimationCurve.EASE_OUT_BACK),
+                animate=anim(200),
+            )
+            text = ft.Text(label, size=10, color=P["accent"] if on else P["muted"], font_family=F_BODY_X)
+            ui["nav"].append(("mob", orb, icon, text))
             items.append(ft.GestureDetector(
-                content=ft.Container(alignment=ft.Alignment.CENTER, content=ft.Stack([indicator,
-                                  ft.Container(content=ft.Column([icon, text], spacing=2,
-                                                                 alignment=ft.MainAxisAlignment.CENTER,
-                                                                 horizontal_alignment=ft.CrossAxisAlignment.CENTER),
-                                               width=74, height=52, alignment=ft.Alignment.CENTER)],
-                                 width=74, height=52)),
+                content=ft.Container(
+                    content=ft.Column([orb, text], spacing=0,
+                                      alignment=ft.MainAxisAlignment.END,
+                                      horizontal_alignment=ft.CrossAxisAlignment.CENTER),
+                    height=64, alignment=ft.Alignment.BOTTOM_CENTER,
+                ),
                 on_tap=lambda _, i=i: go_tab(i), mouse_cursor=ft.MouseCursor.CLICK, expand=1))
-        return ft.Container(
-            content=ft.Row(items, alignment=ft.MainAxisAlignment.SPACE_AROUND),
-            bgcolor=rgba(ICE_NAVY, 0.95) if P["is_dark"] else rgba(ICE_CYAN, 0.95),
+        bar_bg = ft.Container(
+            height=62,
+            bgcolor=rgba(ICE_NAVY, 0.96) if P["is_dark"] else P["surface_strong"],
             border=line(1, P["line_strong"]),
             border_radius=24,
-            margin=ft.Margin(left=14, top=0, right=14, bottom=14),
-            padding=ft.Padding(left=8, top=8, right=8, bottom=8),
-            clip_behavior=ft.ClipBehavior.ANTI_ALIAS,
-            shadow=neon_glow(alpha=0.14, blur=20, spread=0))
+            shadow=neon_glow(alpha=0.14, blur=20, spread=0),
+            left=14, right=14, bottom=12,
+        )
+        bar_items = ft.Container(
+            content=ft.Row(items, alignment=ft.MainAxisAlignment.SPACE_AROUND),
+            left=18, right=18, bottom=18,
+        )
+        return ft.Container(
+            content=ft.Stack([bar_bg, bar_items]),
+            height=90,
+        )
 
     def build_ai_fab():
         btn = ft.Container(
@@ -2785,8 +3102,14 @@ def main(page: ft.Page):
             labels.clear()
         page.appbar = None
         wide = is_wide_screen()
-        layout_state["wide"] = wide
-        host = ft.Container(content=builders[start_tab](), expand=True)
+        layout_state["tier"] = layout_tier()
+        host = ft.AnimatedSwitcher(
+            content=builders[start_tab](),
+            transition=ft.AnimatedSwitcherTransition.FADE,
+            duration=180 if prefs["motion"] else 1,
+            reverse_duration=120 if prefs["motion"] else 1,
+            expand=True,
+        )
         ui["host"] = host
         if wide:
             shell = ft.Row([build_sidebar_nav(start_tab), host], spacing=0, expand=True)
@@ -2796,7 +3119,7 @@ def main(page: ft.Page):
                 ft.Container(content=host, left=0, top=0, right=0, bottom=0),
                 ft.Container(content=build_mobile_nav(start_tab), left=0, right=0, bottom=0),
             ], expand=True)
-            fab_box = ft.Container(content=build_ai_fab(), right=18, bottom=98)
+            fab_box = ft.Container(content=build_ai_fab(), right=18, bottom=104)
         mount(ft.Stack([ft.Container(content=shell, left=0, top=0, right=0, bottom=0), fab_box], expand=True))
         start_ticker()
 
@@ -2824,18 +3147,37 @@ def main(page: ft.Page):
     def build_login_screen():
         nonlocal username_input, password_input, status_text, login_button, login_spinner, remember_input
         page.appbar = None
-        username_input = ice_field("Student ID", ft.Icons.PERSON_OUTLINE_ROUNDED)
+        def clear_err(_):
+            if ui.get("login_error_box") is not None and ui["login_error_box"].visible:
+                set_login_error(None)
+                page.update()
+
+        username_input = ice_field("Student ID", ft.Icons.PERSON_OUTLINE_ROUNDED, on_change=clear_err)
         password_input = ice_field("Password", ft.Icons.LOCK_OUTLINE_ROUNDED, password=True,
-                                   on_submit=login_action)
+                                   on_submit=login_action, on_change=clear_err)
         username_input.expand = True
         password_input.expand = True
         status_text = txt("Use your university Moodle credentials.", 13, P["muted"], F_BODY,
                           text_align=ft.TextAlign.CENTER)
         login_spinner = ft.ProgressRing(width=22, height=22, stroke_width=3, color=accent(), visible=False)
-        remember_input = (ft.Checkbox(
-            label="Remember me (stored securely on this device)", value=False, active_color=P["accent"],
-            check_color=P["accent_ink"], label_style=ft.TextStyle(font_family=F_BODY_B, size=13, color=P["text"]))
-            if secure is not None else None)
+        remember_input = ft.Checkbox(
+            label="Stay signed in on this device", value=True, active_color=P["accent"],
+            check_color=P["accent_ink"], label_style=ft.TextStyle(font_family=F_BODY_B, size=13, color=P["text"]),
+        )
+        err_text = txt("", 12, ERROR_RED, F_BODY_X, expand=True)
+        err_box = ft.Container(
+            content=ft.Row([
+                ft.Icon(ft.Icons.ERROR_OUTLINE_ROUNDED, size=18, color=ERROR_RED),
+                err_text,
+            ], spacing=8, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+            bgcolor=rgba(ERROR_RED, 0.14),
+            border=line(1.5, ERROR_RED),
+            border_radius=12,
+            padding=ft.Padding(left=12, top=10, right=12, bottom=10),
+            visible=False,
+        )
+        ui["login_error_box"] = err_box
+        ui["login_error_text"] = err_text
         login_button = ice_button("Sign in", login_action, icon=ft.Icons.ARROW_FORWARD_ROUNDED, height=52)
         login_button.expand = True
 
@@ -2858,12 +3200,17 @@ def main(page: ft.Page):
                 [heading("Sign in", 22),
                  ft.Row([username_input]),
                  ft.Row([password_input]),
-                 *([remember_input] if remember_input is not None else []),
+                 err_box,
+                 remember_input,
                  ft.Row([login_button]),
                  ft.Row([login_spinner, status_text], alignment=ft.MainAxisAlignment.CENTER,
                         vertical_alignment=ft.CrossAxisAlignment.CENTER, spacing=10)],
-                spacing=16, horizontal_alignment=ft.CrossAxisAlignment.STRETCH),
-            padding=24)
+                spacing=14, horizontal_alignment=ft.CrossAxisAlignment.STRETCH),
+            padding=24,
+            offset=ft.Offset(0, 0),
+            animate_offset=anim(55, ft.AnimationCurve.LINEAR),
+        )
+        ui["login_form"] = form
         card_column = ft.Container(
             content=ft.Column([hero, form], spacing=18, tight=True),
             width=min(440, max((page.width or 900) - 40, 280)),

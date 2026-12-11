@@ -2,6 +2,7 @@
 settings.json
 schedules.json
 task_progress.json
+studied_materials.json
 custom_events.json
 reminders.json
 cache_*.json

@@ -7,7 +7,7 @@ from datetime import date, datetime
 
 import requests
 
-from config import DAYS, fmt_time
+from config import DAYS, fmt_time, to_minutes
 from moodle import format_remaining
 from theme import course_code, english_course_title
 
@@ -101,6 +101,15 @@ def build_study_context(student_name, courses, items, completed_urls, schedule_e
         + (f" @ {e['room']}" if e.get("room") else "")
         for e in today_classes
     ]
+    free_breaks = []
+    for i in range(len(today_classes) - 1):
+        end_cur = to_minutes(today_classes[i]["end"])
+        start_nxt = to_minutes(today_classes[i + 1]["start"])
+        gap = start_nxt - end_cur
+        if gap >= 20:
+            free_breaks.append(
+                f"- {fmt_time(today_classes[i]['end'])}–{fmt_time(today_classes[i + 1]['start'])} ({gap} min free gap)"
+            )
     exam_lines = [
         f"- [{e.get('category', 'exam').upper()}] {e['subject']} on {e.get('date') or e.get('day')} {fmt_time(e['start'])}"
         for e in exams[:10]
@@ -118,6 +127,7 @@ def build_study_context(student_name, courses, items, completed_urls, schedule_e
         "Upcoming pending tasks:\n" + ("\n".join(pending[:15]) if pending else "- None"),
         "Overdue tasks:\n" + ("\n".join(overdue[:10]) if overdue else "- None"),
         f"Today's classes ({today_name}):\n" + ("\n".join(class_lines) if class_lines else "- No classes scheduled today"),
+        "Today's free breaks for study time-blocking:\n" + ("\n".join(free_breaks) if free_breaks else "- Open day / no gaps between classes"),
         "Upcoming exams:\n" + ("\n".join(exam_lines) if exam_lines else "- None recorded"),
         "New course uploads:\n" + ("\n".join(recent_lines) if recent_lines else "- None"),
     ]
