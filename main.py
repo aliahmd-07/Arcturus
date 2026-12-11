@@ -1109,20 +1109,22 @@ def main(page: ft.Page):
             content=urgency_text, bgcolor=P["surface_soft"], border=line(1, P["line_strong"]),
             border_radius=20, padding=ft.Padding(left=9, top=3, right=9, bottom=3),
             visible=bool(due))
-        digits = {k: ft.Text("00", size=21, color=P["accent"], font_family=F_DISPLAY) for k in "dhms"}
+        compact_cd = not is_wide_screen()
+        digits = {k: ft.Text("00", size=18 if compact_cd else 21, color=P["accent"], font_family=F_DISPLAY) for k in "dhms"}
 
         def digit_box(k, label):
             return ft.Column(
-                [ft.Container(content=digits[k], width=58, height=54, alignment=ft.Alignment.CENTER,
+                [ft.Container(content=digits[k], width=48 if compact_cd else 58, height=46 if compact_cd else 54,
+                              alignment=ft.Alignment.CENTER,
                               bgcolor=P["surface_soft"], border=line(1, P["line_strong"]),
                               border_radius=12,
                               shadow=neon_glow(alpha=0.14, blur=12, spread=0)),
-                 txt(label, 11, P["muted"], F_BODY_X)],
-                spacing=5, horizontal_alignment=ft.CrossAxisAlignment.CENTER)
+                 txt(label, 10 if compact_cd else 11, P["muted"], F_BODY_X)],
+                spacing=4, horizontal_alignment=ft.CrossAxisAlignment.CENTER)
 
         def colon():
-            return ft.Container(content=txt(":", 22, P["accent"], F_DISPLAY),
-                                margin=ft.Margin(left=0, top=0, right=0, bottom=18))
+            return ft.Container(content=txt(":", 18 if compact_cd else 22, P["accent"], F_DISPLAY),
+                                margin=ft.Margin(left=0, top=0, right=0, bottom=16))
 
         last_snap = {"badge": None, "sec": None}
 
@@ -1627,7 +1629,8 @@ def main(page: ft.Page):
         spinner = ft.ProgressRing(width=18, height=18, stroke_width=2.5, color=P["accent"], visible=False)
         status_label = txt("", 11, P["muted"], F_BODY, expand=True, max_lines=2, overflow=ft.TextOverflow.ELLIPSIS)
 
-        key_field = ice_field("Paste Google AI Studio GEMINI_API_KEY", ft.Icons.KEY_ROUNDED, password=True)
+        key_field = ice_field("API Key", ft.Icons.KEY_ROUNDED, password=True,
+                              hint_text="Paste Google AI Studio key")
         key_field.expand = True
         key_banner = ft.Container(visible=False)
 
@@ -1791,9 +1794,9 @@ def main(page: ft.Page):
 
     def open_add_reminder_dialog(_=None):
         base = cal["selected"] or date.today()
-        title_f = ice_field("What should we remind you about?", ft.Icons.EDIT_NOTE_ROUNDED)
-        date_f = ice_field("Date (YYYY-MM-DD)", ft.Icons.CALENDAR_TODAY_ROUNDED)
-        time_f = ice_field("Time (HH:MM, 24h)", ft.Icons.ACCESS_TIME_ROUNDED)
+        title_f = ice_field("Title", ft.Icons.EDIT_NOTE_ROUNDED, hint_text="What should we remind you about?")
+        date_f = ice_field("Date", ft.Icons.CALENDAR_TODAY_ROUNDED, hint_text="YYYY-MM-DD")
+        time_f = ice_field("Time (24h)", ft.Icons.ACCESS_TIME_ROUNDED, hint_text="HH:MM")
         title_f.expand = True
         date_f.expand = True
         time_f.expand = True
@@ -2391,13 +2394,15 @@ def main(page: ft.Page):
 
         def stat(value, label, glow_on=False):
             return glass_box(
-                ft.Column([ft.Text(str(value), size=26, color=P["accent"], font_family=F_DISPLAY),
-                           txt(label, 11, P["muted"], F_BODY_X)], spacing=0),
+                ft.Column([ft.Text(str(value), size=24, color=P["accent"], font_family=F_DISPLAY, max_lines=1),
+                           txt(label, 10, P["muted"], F_BODY_X, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS)],
+                          spacing=2),
                 padding=12, glow=glow_on, expand=True)
 
         def info_row(label, value):
-            return ft.Row([txt(label, 13, P["muted"], F_BODY), ft.Container(expand=True),
-                           txt(value, 13, font=F_BODY_X)])
+            return ft.Row([txt(label, 13, P["muted"], F_BODY, expand=True, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
+                           txt(value, 13, font=F_BODY_X, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS,
+                               text_align=ft.TextAlign.RIGHT)], spacing=8)
 
         def toggle_row(label, hint, value, on_change):
             return ft.Row(
@@ -2457,9 +2462,9 @@ def main(page: ft.Page):
 
         stats_row = ft.Row([
             stat(len(courses_list), "COURSES", glow_on=True),
-            stat(due_soon, "DUE IN 7 DAYS"),
-            stat(fresh, "NEW ITEMS"),
-        ], spacing=12)
+            stat(due_soon, "DUE 7D"),
+            stat(fresh, "NEW"),
+        ], spacing=10)
         details_card = glass_box(ft.Column([
             heading("Student details", 17),
             info_row("Academic status", "Active student"),
@@ -2872,13 +2877,13 @@ def main(page: ft.Page):
         chosen_view = {"v": sched["view"]}
         today_name = DAYS[(date.today().weekday() + 1) % 7]
         chosen_day = {"d": sched["day"] or today_name}
-        subject_f = ice_field("Subject (e.g. Physics 1)", ft.Icons.MENU_BOOK_ROUNDED)
-        date_f = ice_field("Date (YYYY-MM-DD or DD/MM/YYYY)", ft.Icons.EVENT_ROUNDED)
-        day_f = ice_field("Weekday (optional if Date is set)", ft.Icons.CALENDAR_VIEW_DAY_ROUNDED)
-        start_f = ice_field("Start (e.g. 9:00 AM or 09:00)", ft.Icons.PLAY_ARROW_ROUNDED)
-        end_f = ice_field("End (optional for exams; e.g. 11:00 AM)", ft.Icons.STOP_ROUNDED)
-        room_f = ice_field("Room / hall (optional)", ft.Icons.PLACE_OUTLINED)
-        kind_f = ice_field("Type: Lecture / Section / Lab (optional)", ft.Icons.LABEL_OUTLINE_ROUNDED)
+        subject_f = ice_field("Subject", ft.Icons.MENU_BOOK_ROUNDED, hint_text="e.g. Physics 1")
+        date_f = ice_field("Date", ft.Icons.EVENT_ROUNDED, hint_text="YYYY-MM-DD or DD/MM/YYYY")
+        day_f = ice_field("Weekday", ft.Icons.CALENDAR_VIEW_DAY_ROUNDED, hint_text="Optional if Date is set")
+        start_f = ice_field("Start time", ft.Icons.PLAY_ARROW_ROUNDED, hint_text="e.g. 9:00 AM or 09:00")
+        end_f = ice_field("End time", ft.Icons.STOP_ROUNDED, hint_text="Optional for exams; e.g. 11:00 AM")
+        room_f = ice_field("Room / hall", ft.Icons.PLACE_OUTLINED, hint_text="Optional (e.g. SA2-19)")
+        kind_f = ice_field("Type", ft.Icons.LABEL_OUTLINE_ROUNDED, hint_text="Lecture / Section / Lab")
         error = txt("", 12, P["status_alert"])
 
         cat_row = ft.Row(spacing=8, scroll=ft.ScrollMode.HIDDEN)
