@@ -4,6 +4,12 @@
   <p><strong>A fast, Arctic Ice Moodle companion app for EAEAT engineering students — built for Android, Windows, and Web.</strong></p>
 
   <p>
+    <a href="https://github.com/aliahmd-07/Arcturus/releases/latest">
+      <img src="https://img.shields.io/badge/Download-Android%20%26%20Windows%20(Latest)-C1E8FF?style=for-the-badge&logo=github&logoColor=021024" alt="Download Latest Release" />
+    </a>
+  </p>
+
+  <p>
     <img src="https://img.shields.io/badge/Python-3.11+-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python" />
     <img src="https://img.shields.io/badge/Flet-1.x-052659?style=flat-square&logo=flutter&logoColor=C1E8FF" alt="Flet" />
     <img src="https://img.shields.io/badge/Platform-Android%20%7C%20Windows%20%7C%20Web-5483B3?style=flat-square" alt="Platforms" />

@@ -1,11 +1,13 @@
 [project]
 name = "arcturus"
-version = "1.2.0"
+version = "1.2.1"
 description = "Arcturus — EAEAT engineering student companion for Moodle courses, deadlines, timetable, and AI study guidance."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
-    "flet>=1.0.5",
+    "flet>=1.1.4",
+    "flet-notifications>=1.1.4",
+    "tzdata",
     "requests>=2.32.0",
     "beautifulsoup4>=4.12.0",
     "pillow>=10.0.0",
@@ -21,8 +23,11 @@ copyright = "Copyright (C) 2026 Arcturus"
 path = "."
 
 [tool.flet.splash]
-color = "#021024"
-dark_color = "#021024"
+color = "#0E101F"
+dark_color = "#0E101F"
 
 [tool.flet.android.permission]
 "android.permission.INTERNET" = true
+"android.permission.POST_NOTIFICATIONS" = true
+"android.permission.SCHEDULE_EXACT_ALARM" = true
+"android.permission.RECEIVE_BOOT_COMPLETED" = true

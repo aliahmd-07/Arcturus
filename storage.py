@@ -52,21 +52,44 @@ class ReminderStore(_JsonFile):
         with self._lock:
             return list(self._load().get(key, {}).get("offsets", []))
 
-    def set_offsets(self, key, title, due, offsets):
+    def get_selected(self, key):
+        offs = self.get_offsets(key)
+        return offs[0] if offs else None
+
+    def get_fire_at(self, key):
+        with self._lock:
+            raw = self._load().get(key, {}).get("fire_at")
+        if not raw:
+            return None
+        try:
+            return datetime.fromisoformat(raw)
+        except ValueError:
+            return None
+
+    def set_single(self, key, title, due, hours):
+        """Set ONE reminder firing `hours` from NOW (or clear when hours is None/0)."""
         with self._lock:
             data = self._load()
-            if not offsets:
+            if not hours or hours <= 0:
                 data.pop(key, None)
-            else:
-                now = datetime.now()
-                fired = [h for h in offsets if due - timedelta(hours=h) <= now]
-                data[key] = {
-                    "title": title,
-                    "due": due.isoformat(),
-                    "offsets": sorted(offsets),
-                    "fired": fired,
-                }
+                self._save(data)
+                return None
+            fire_at = datetime.now() + timedelta(hours=float(hours))
+            data[key] = {
+                "title": title,
+                "due": due.isoformat() if due else "",
+                "offsets": [hours],
+                "fire_at": fire_at.isoformat(),
+                "fired": [],
+            }
             self._save(data)
+            return fire_at
+
+    def set_offsets(self, key, title, due, offsets):
+        if not offsets:
+            self.set_single(key, title, due, None)
+        else:
+            self.set_single(key, title, due, offsets[0])
 
     def pop_due(self, prefix):
         out, now = [], datetime.now()
@@ -75,12 +98,21 @@ class ReminderStore(_JsonFile):
             for key, item in data.items():
                 if not key.startswith(prefix):
                     continue
-                due = datetime.fromisoformat(item["due"])
+                due_raw = item.get("due")
+                due = datetime.fromisoformat(due_raw) if due_raw else now
+                fire_raw = item.get("fire_at")
+                if fire_raw:
+                    fire_at = datetime.fromisoformat(fire_raw)
+                    hours = (item.get("offsets") or [0])[0]
+                    if hours not in item.get("fired", []) and now >= fire_at:
+                        item.setdefault("fired", []).append(hours)
+                        out.append((item["title"], hours, due))
+                    continue
                 if due <= now:
                     continue
-                for hours in item["offsets"]:
-                    if hours not in item["fired"] and due - timedelta(hours=hours) <= now:
-                        item["fired"].append(hours)
+                for hours in item.get("offsets", []):
+                    if hours not in item.get("fired", []) and due - timedelta(hours=hours) <= now:
+                        item.setdefault("fired", []).append(hours)
                         out.append((item["title"], hours, due))
             if out:
                 self._save(data)
@@ -106,7 +138,7 @@ def short_offset(hours):
 
 
 def describe_offset(hours):
-    return f"{short_offset(hours)} before"
+    return f"in {short_offset(hours)}"
 
 
 def parse_custom_offsets(text):

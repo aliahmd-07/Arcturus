@@ -1,6 +1,7 @@
 """Arcturus — Flet 1.x UI entry point for the EAEAT student companion."""
 
 import asyncio
+import hashlib
 import os
 import re
 import subprocess
@@ -18,6 +19,11 @@ try:  # optional: encrypted storage for 'Remember me'
     from flet_secure_storage import SecureStorage
 except ImportError:  # pragma: no cover
     SecureStorage = None
+
+try:  # native OS notifications on Android / Windows / iOS
+    from flet_notifications import Notifications
+except ImportError:  # pragma: no cover
+    Notifications = None
 
 from ai import (
     GEMINI_DEFAULT_MODEL,
@@ -172,6 +178,10 @@ def main(page: ft.Page):
     paths_service = ft.StoragePaths()
     shared_prefs = ft.SharedPreferences()
     haptic = ft.HapticFeedback()
+    try:
+        notif_service = Notifications() if Notifications is not None else None
+    except Exception:
+        notif_service = None
     try:
         secure = SecureStorage() if SecureStorage is not None else None
     except Exception:
@@ -970,13 +980,36 @@ def main(page: ft.Page):
             page.run_task(ticker)
             page.run_task(auto_refresh_loop)
 
+    async def schedule_os_notification(key, title, fire_at, due=None):
+        if notif_service is None:
+            return
+        nid = int(hashlib.sha1(key.encode("utf-8")).hexdigest()[:7], 16)
+        try:
+            await notif_service.cancel(nid)
+        except Exception:
+            pass
+        if fire_at is None:
+            return
+        try:
+            granted = await notif_service.request_permissions()
+            if granted is False:
+                return
+            due_hint = f" · due {due:%a %d %b, %I:%M %p}" if due else ""
+            await notif_service.schedule(
+                id=nid,
+                title=f"Arcturus · {title}",
+                body=f"Reminder for {title}{due_hint}",
+                scheduled_time=fire_at,
+            )
+        except Exception:
+            pass
+
     def open_custom_hours_dialog(task, on_saved):
         due = task["due"]
         key = user_prefix() + task["url"]
-        current = reminder_store.get_offsets(key)
+        selected = reminder_store.get_selected(key)
         presets = (24, 48, 72)
-        existing_custom = [h for h in current if h not in presets]
-        init_mins = int(round(float(existing_custom[0]) * 60)) if existing_custom else 0
+        init_mins = int(round(float(selected) * 60)) if (selected and selected not in presets) else 0
         init_w, rem = divmod(init_mins, 7 * 24 * 60)
         init_d, rem = divmod(rem, 24 * 60)
         init_h, init_m = divmod(rem, 60)
@@ -1021,27 +1054,27 @@ def main(page: ft.Page):
                 return
             w_v, d_v, h_v, m_v = vals
             total_mins = (w_v * 7 * 24 * 60) + (d_v * 24 * 60) + (h_v * 60) + m_v
-            kept_presets = [h for h in current if h in presets]
             if total_mins == 0:
-                reminder_store.set_offsets(key, task["title"], due, sorted(set(kept_presets)))
+                reminder_store.set_single(key, task["title"], due, None)
+                page.run_task(schedule_os_notification, key, task["title"], None, due)
                 page.pop_dialog()
-                show_snack("Custom reminder cleared.")
+                show_snack("Reminder cleared.")
                 on_saved()
                 return
             hours_val = round(total_mins / 60.0, 4)
             if hours_val == int(hours_val):
                 hours_val = int(hours_val)
-            offsets = sorted(set(kept_presets + [hours_val]))
-            reminder_store.set_offsets(key, task["title"], due, offsets)
+            fire_at = reminder_store.set_single(key, task["title"], due, hours_val)
+            page.run_task(schedule_os_notification, key, task["title"], fire_at, due)
             page.pop_dialog()
-            show_snack(f"Reminder set: {short_offset(hours_val)} before.")
+            show_snack(f"Notification set for {fire_at:%a %d %b, %I:%M %p}.")
             on_saved()
 
         page.show_dialog(ice_dialog(
             "Custom reminder",
             ft.Column([
                 txt(task["title"], 14, P["text"], F_BODY_X),
-                txt("Remind me this long before the deadline (leave all 0 to clear):", 12, P["muted"], F_BODY),
+                txt("Notify me this long from now (leave all 0 to clear):", 12, P["muted"], F_BODY),
                 ft.Row([w_col, d_col, h_col, m_col], spacing=8),
                 err,
             ], tight=True, spacing=12, width=340),
@@ -1174,14 +1207,16 @@ def main(page: ft.Page):
         else:
             countdown_row = txt("No due date found for this item.", 13, P["muted"])
 
-        # --- reminder toggles (1 / 2 / 3 days before + custom) -----------------------
+        # --- single-select reminder (1 / 2 / 3 days or custom FROM NOW) --------------
         bell = ft.Icon(ft.Icons.NOTIFICATIONS_ACTIVE_ROUNDED, size=18, color=P["accent"], visible=False)
         done_badge = chip("DONE", P["accent"], P["accent_ink"], size=10, glow=True)
         done_badge.visible = state["done"] and not due
         chips_row = ft.Row(wrap=True, spacing=8, run_spacing=8)
+        rem_caption = txt("", 12, P["muted"])
 
         def rebuild_chips():
-            current = reminder_store.get_offsets(key)
+            selected = reminder_store.get_selected(key)
+            fire_at = reminder_store.get_fire_at(key)
             chips = []
 
             def make(label, active, on_tap):
@@ -1194,12 +1229,18 @@ def main(page: ft.Page):
                 return press(box, on_tap)
 
             for hours, label in ((24, "1 day"), (48, "2 days"), (72, "3 days")):
-                chips.append(make(label, hours in current, lambda _, h=hours: toggle_preset(h)))
-            extra = [h for h in current if h not in (24, 48, 72)]
-            chips.append(make("Custom" + (f" ({', '.join(short_offset(h) for h in extra)})" if extra else ""),
-                              bool(extra), lambda _: open_custom_hours_dialog(task, after_custom)))
+                chips.append(make(label, selected == hours, lambda _, h=hours: toggle_preset(h)))
+            is_custom_sel = selected is not None and selected not in (24, 48, 72)
+            chips.append(make("Custom" + (f" ({short_offset(selected)})" if is_custom_sel else ""),
+                              is_custom_sel, lambda _: open_custom_hours_dialog(task, after_custom)))
             chips_row.controls = chips
-            bell.visible = bool(current)
+            bell.visible = selected is not None
+            if passed:
+                rem_caption.value = "Passed — no reminders needed."
+            elif fire_at is not None:
+                rem_caption.value = f"Notify on {fire_at:%a %d %b, %I:%M %p}"
+            else:
+                rem_caption.value = "Notify me in (pick one):"
 
         def after_custom():
             rebuild_chips()
@@ -1209,10 +1250,15 @@ def main(page: ft.Page):
             if passed or not due:
                 show_snack("This deadline has already passed.")
                 return
-            current = reminder_store.get_offsets(key)
-            new = [h for h in current if h != hours] if hours in current else current + [hours]
-            reminder_store.set_offsets(key, task["title"], due, sorted(set(new)))
+            selected = reminder_store.get_selected(key)
+            new_hours = None if selected == hours else hours
+            fire_at = reminder_store.set_single(key, task["title"], due, new_hours)
+            page.run_task(schedule_os_notification, key, task["title"], fire_at, due)
             rebuild_chips()
+            if fire_at is not None:
+                show_snack(f"Notification set for {fire_at:%a %d %b, %I:%M %p}.")
+            else:
+                show_snack("Reminder turned off.")
             page.update()
 
         rebuild_chips()
@@ -1276,8 +1322,7 @@ def main(page: ft.Page):
 
         body = [countdown_row]
         if due:
-            body.append(txt("Passed — no reminders needed." if passed else "Remind me before the deadline",
-                            12, P["muted"]))
+            body.append(rem_caption)
             if not passed:
                 body.append(chips_row)
         body.append(ft.Row(actions, wrap=True, spacing=10, run_spacing=10))
